@@ -1,5 +1,7 @@
+import csv
 import os
-from datetime import date, timedelta
+from collections import defaultdict
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +16,9 @@ from garminconnect import (
 )
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+HEVY_COLUMNS = {"title", "start_time", "end_time", "exercise_title", "set_index"}
 
 app = FastAPI(title="Garmin Training Dashboard API")
 app.add_middleware(
@@ -118,7 +123,120 @@ def _totals(activities: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def build_dashboard(activities: list[dict[str, Any]], today: date) -> dict[str, Any]:
+def build_hevy_summary(rows: list[dict[str, str]], today: date) -> dict[str, Any]:
+    current_start = today - timedelta(days=6)
+    previous_start = today - timedelta(days=13)
+    workouts: dict[tuple[str, datetime, datetime], list[dict[str, str]]] = defaultdict(list)
+
+    for row in rows:
+        try:
+            title = row["title"].strip()
+            start = datetime.strptime(row["start_time"], "%d %b %Y, %H:%M")
+            end = datetime.strptime(row["end_time"], "%d %b %Y, %H:%M")
+        except (KeyError, AttributeError, TypeError, ValueError) as error:
+            raise ValueError("CSV contains an invalid workout row") from error
+        if not title or end < start:
+            raise ValueError("CSV contains an invalid workout row")
+        workouts[(title, start, end)].append(row)
+
+    summarized = []
+    for (title, start, end), sets in workouts.items():
+        exercises = {row["exercise_title"] for row in sets if row["exercise_title"]}
+        summarized.append(
+            {
+                "id": f"{start.isoformat()}-{title}",
+                "title": title,
+                "date": start.date().isoformat(),
+                "duration_seconds": max(0, round((end - start).total_seconds())),
+                "sets": len(sets),
+                "exercises": len(exercises),
+                "_start": start,
+            }
+        )
+
+    def totals(selected: list[dict[str, Any]]) -> dict[str, int]:
+        return {
+            "sessions": len(selected),
+            "duration_seconds": sum(workout["duration_seconds"] for workout in selected),
+            "sets": sum(workout["sets"] for workout in selected),
+        }
+
+    current = [
+        workout
+        for workout in summarized
+        if current_start <= workout["_start"].date() <= today
+    ]
+    previous = [
+        workout
+        for workout in summarized
+        if previous_start <= workout["_start"].date() < current_start
+    ]
+    recent = sorted(current, key=lambda workout: workout["_start"], reverse=True)[:5]
+    daily_duration = {current_start + timedelta(days=offset): 0 for offset in range(7)}
+    for workout in current:
+        daily_duration[workout["_start"].date()] += workout["duration_seconds"]
+
+    return {
+        "available": True,
+        "period": {"from": current_start.isoformat(), "to": today.isoformat()},
+        "totals": totals(current),
+        "previous_totals": totals(previous),
+        "daily_training_seconds": [
+            {"date": day.isoformat(), "seconds": seconds}
+            for day, seconds in daily_duration.items()
+        ],
+        "recent_workouts": [
+            {key: value for key, value in workout.items() if key != "_start"}
+            for workout in recent
+        ],
+    }
+
+
+def load_hevy_summary(today: date) -> dict[str, Any]:
+    configured_path = Path(os.getenv("HEVY_CSV_PATH", "data/workout_data.csv")).expanduser()
+    csv_path = (
+        configured_path if configured_path.is_absolute() else PROJECT_ROOT / configured_path
+    )
+    if not csv_path.is_file():
+        return {
+            "available": False,
+            "period": {
+                "from": (today - timedelta(days=6)).isoformat(),
+                "to": today.isoformat(),
+            },
+            "totals": {"sessions": 0, "duration_seconds": 0, "sets": 0},
+            "previous_totals": {"sessions": 0, "duration_seconds": 0, "sets": 0},
+            "daily_training_seconds": [
+                {
+                    "date": (today - timedelta(days=6 - offset)).isoformat(),
+                    "seconds": 0,
+                }
+                for offset in range(7)
+            ],
+            "recent_workouts": [],
+        }
+
+    try:
+        with csv_path.open(newline="", encoding="utf-8-sig") as file:
+            reader = csv.DictReader(file)
+            if not reader.fieldnames or not HEVY_COLUMNS.issubset(reader.fieldnames):
+                raise ValueError("CSV does not contain the expected Hevy export columns")
+            return build_hevy_summary(list(reader), today)
+    except (OSError, UnicodeError, ValueError, KeyError, csv.Error) as error:
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Could not read the Hevy export. Check HEVY_CSV_PATH and make sure "
+                "it points to an unmodified Hevy workout CSV."
+            ),
+        ) from error
+
+
+def build_dashboard(
+    activities: list[dict[str, Any]],
+    today: date,
+    strength_daily_seconds: dict[date, int] | None = None,
+) -> dict[str, Any]:
     current_start = today - timedelta(days=6)
     previous_start = today - timedelta(days=13)
     current_activities = [
@@ -144,7 +262,11 @@ def build_dashboard(activities: list[dict[str, Any]], today: date) -> dict[str, 
         "totals": _totals(current_activities),
         "previous_totals": _totals(previous_activities),
         "daily_training_seconds": [
-            {"date": day.isoformat(), "seconds": round(seconds)}
+            {
+                "date": day.isoformat(),
+                "seconds": round(seconds),
+                "strength_seconds": (strength_daily_seconds or {}).get(day, 0),
+            }
             for day, seconds in daily_duration.items()
         ],
         "activities": sorted(
@@ -177,4 +299,11 @@ def dashboard() -> dict[str, Any]:
             status_code=502,
             detail="Could not reach Garmin Connect. Please try again later.",
         ) from error
-    return build_dashboard(activities, today)
+    hevy = load_hevy_summary(today)
+    strength_daily_seconds = {
+        date.fromisoformat(item["date"]): item["seconds"]
+        for item in hevy["daily_training_seconds"]
+    }
+    result = build_dashboard(activities, today, strength_daily_seconds)
+    result["hevy"] = hevy
+    return result

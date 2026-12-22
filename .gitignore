@@ -1,6 +1,7 @@
 .env
 .garmin_tokens/
 **/garmin_tokens.json
+/data/workout_data.csv
 .venv/
 __pycache__/
 .pytest_cache/

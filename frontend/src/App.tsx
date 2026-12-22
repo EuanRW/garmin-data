@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import PlanTab from "./PlanTab";
+import StrengthPlanTab from "./StrengthPlanTab";
 
 type Totals = {
   sessions: number;
@@ -11,7 +12,25 @@ type DashboardData = {
   period: { from: string; to: string };
   totals: Totals;
   previous_totals: Totals;
-  daily_training_seconds: { date: string; seconds: number }[];
+  hevy: {
+    available: boolean;
+    period: { from: string; to: string };
+    totals: { sessions: number; duration_seconds: number; sets: number };
+    previous_totals: { sessions: number; duration_seconds: number; sets: number };
+    recent_workouts: {
+      id: string;
+      title: string;
+      date: string;
+      duration_seconds: number;
+      sets: number;
+      exercises: number;
+    }[];
+  };
+  daily_training_seconds: {
+    date: string;
+    seconds: number;
+    strength_seconds: number;
+  }[];
   activities: {
     id: string;
     name: string;
@@ -48,7 +67,7 @@ function App() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<"overview" | "plan">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "plan" | "strength">("overview");
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -77,7 +96,9 @@ function App() {
     () =>
       Math.max(
         1,
-        ...(data?.daily_training_seconds.map((day) => day.seconds) ?? []),
+        ...(data?.daily_training_seconds.map(
+          (day) => day.seconds + day.strength_seconds,
+        ) ?? []),
       ),
     [data],
   );
@@ -121,6 +142,16 @@ function App() {
           onClick={() => setActiveTab("plan")}
         >
           Marathon plan <span className="tab-period">18 WEEKS</span>
+        </button>
+        <button
+          id="strength-plan-tab"
+          className={`dashboard-tab ${activeTab === "strength" ? "active" : ""}`}
+          role="tab"
+          aria-selected={activeTab === "strength"}
+          aria-controls="strength-plan-panel"
+          onClick={() => setActiveTab("strength")}
+        >
+          Strength plan <span className="tab-period">18 WEEKS</span>
         </button>
       </nav>
 
@@ -176,6 +207,17 @@ function App() {
           trend={data ? changeLabel(data.totals.sessions, data.previous_totals.sessions) : ""}
           loading={loading && !data}
         />
+        <StatCard
+          icon="＋"
+          label="STRENGTH SESSIONS"
+          value={data?.hevy?.available ? String(data.hevy.totals.sessions) : "—"}
+          trend={
+            data?.hevy?.available
+              ? `${formatDuration(data.hevy.totals.duration_seconds)} · ${data.hevy.totals.sets} sets`
+              : "Add a Hevy CSV to see strength training"
+          }
+          loading={loading && !data}
+        />
       </section>
 
       <section className="content-grid">
@@ -188,17 +230,31 @@ function App() {
             <span className="panel-unit">TIME / DAY</span>
           </div>
           {data ? (
-            <div className="chart" role="img" aria-label="Training time by day for the last seven days">
+            <div className="chart" role="img" aria-label="Daily training time by Garmin activities and Hevy strength workouts for the last seven days">
               {data.daily_training_seconds.map((day) => {
                 const date = new Date(`${day.date}T12:00:00Z`);
-                const height = day.seconds === 0 ? 4 : Math.max(10, (day.seconds / maxDailySeconds) * 100);
+                const totalSeconds = day.seconds + day.strength_seconds;
+                const height = totalSeconds === 0 ? 4 : Math.max(10, (totalSeconds / maxDailySeconds) * 100);
+                const garminShare = totalSeconds > 0 ? (day.seconds / totalSeconds) * 100 : 0;
+                const strengthShare = totalSeconds > 0 ? (day.strength_seconds / totalSeconds) * 100 : 0;
                 return (
                   <div className="chart-column" key={day.date}>
                     <span className="chart-value">
-                      {day.seconds > 0 ? formatDuration(day.seconds) : ""}
+                      {totalSeconds > 0 ? formatDuration(totalSeconds) : ""}
                     </span>
                     <div className="bar-track">
-                      <div className={`bar ${day.seconds === 0 ? "bar-empty" : ""}`} style={{ height: `${height}%` }} />
+                      <div
+                        className={`bar ${totalSeconds === 0 ? "bar-empty" : ""}`}
+                        style={{ height: `${height}%` }}
+                        title={`${formatDuration(day.seconds)} Garmin · ${formatDuration(day.strength_seconds)} strength`}
+                      >
+                        {day.seconds > 0 && (
+                          <span className="bar-segment garmin-segment" style={{ height: `${garminShare}%` }} />
+                        )}
+                        {day.strength_seconds > 0 && (
+                          <span className="bar-segment strength-segment" style={{ height: `${strengthShare}%` }} />
+                        )}
+                      </div>
                     </div>
                     <span className="chart-day">
                       {new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" }).format(date)}
@@ -210,6 +266,10 @@ function App() {
           ) : (
             <div className="chart-placeholder">{loading ? "Loading your week…" : "Connect Garmin to see your training."}</div>
           )}
+          <div className="chart-legend" aria-label="Chart legend">
+            <span><i className="legend-swatch garmin-swatch" /> Garmin activity</span>
+            <span><i className="legend-swatch strength-swatch" /> Strength (Hevy)</span>
+          </div>
         </article>
 
         <article className="panel activities-panel">
@@ -245,12 +305,56 @@ function App() {
         </article>
       </section>
 
+      <section className="strength-section">
+        <article className="panel strength-panel">
+          <div className="panel-heading">
+            <div>
+              <div className="eyebrow">STRENGTH TRAINING · HEVY</div>
+              <h2>Recent workouts</h2>
+            </div>
+            {data?.hevy?.available && (
+              <span className="strength-week-total">
+                {data.hevy.totals.sessions} this week · {data.hevy.totals.sets} sets
+              </span>
+            )}
+          </div>
+          {!data?.hevy?.available ? (
+            <div className="strength-empty">
+              Add your Hevy export as <code>data/workout_data.csv</code>, or set{" "}
+              <code>HEVY_CSV_PATH</code> in `.env`.
+            </div>
+          ) : data.hevy.recent_workouts.length > 0 ? (
+            <ul className="hevy-list">
+              {data.hevy.recent_workouts.map((workout) => (
+                <li className="hevy-row" key={workout.id}>
+                  <span className="activity-mark" aria-hidden="true">＋</span>
+                  <div className="hevy-main">
+                    <strong>{workout.title}</strong>
+                    <span>
+                      {formatDate(workout.date)} · {workout.exercises} exercises · {workout.sets} sets
+                    </span>
+                  </div>
+                  <div className="hevy-duration">{formatDuration(workout.duration_seconds)}</div>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="strength-empty">
+              No Hevy workouts in this 7-day window.{" "}
+              {data.hevy.previous_totals.sessions > 0 &&
+                `${data.hevy.previous_totals.sessions} session${data.hevy.previous_totals.sessions === 1 ? "" : "s"} in the previous week.`}
+            </div>
+          )}
+        </article>
+      </section>
+
       <footer>
         <span>PERSONAL TRAINING SNAPSHOT</span>
         <span>Data provided by Garmin Connect</span>
       </footer>
       </div>
       <PlanTab hidden={activeTab !== "plan"} />
+      <StrengthPlanTab hidden={activeTab !== "strength"} />
     </main>
   );
 }
