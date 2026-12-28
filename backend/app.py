@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from garminconnect import (
     Garmin,
@@ -79,6 +79,9 @@ def _garmin_client() -> Garmin:
 
 
 def _activity_day(activity: dict[str, Any]) -> date | None:
+    nested = activity.get("summaryDTO")
+    if isinstance(nested, dict):
+        activity = nested
     timestamp = activity.get("startTimeLocal") or activity.get("startTimeGMT")
     if not isinstance(timestamp, str) or len(timestamp) < 10:
         return None
@@ -279,11 +282,70 @@ def build_dashboard(
 
 @app.get("/api/dashboard")
 def dashboard() -> dict[str, Any]:
+    today = date.today()
+    activities: list[dict[str, Any]] = []
+    garmin_error: str | None = None
     try:
         client = _garmin_client()
         today = client.today()
         start = today - timedelta(days=13)
         activities = client.get_activities_by_date(start.isoformat(), today.isoformat())
+    except GarminConnectTooManyRequestsError as error:
+        garmin_error = "Garmin rate-limited the request. Please wait a while and try again."
+    except GarminConnectAuthenticationError as error:
+        garmin_error = "Garmin authentication expired. Check your credentials and retry."
+    except GarminConnectConnectionError as error:
+        garmin_error = "Could not reach Garmin Connect. Please try again later."
+    except HTTPException as error:
+        garmin_error = str(error.detail)
+
+    try:
+        hevy = load_hevy_summary(today)
+        hevy_error: str | None = None
+    except HTTPException as error:
+        hevy_error = str(error.detail)
+        hevy = {
+            "available": False,
+            "period": {
+                "from": (today - timedelta(days=6)).isoformat(),
+                "to": today.isoformat(),
+            },
+            "totals": {"sessions": 0, "duration_seconds": 0, "sets": 0},
+            "previous_totals": {"sessions": 0, "duration_seconds": 0, "sets": 0},
+            "daily_training_seconds": [
+                {
+                    "date": (today - timedelta(days=6 - offset)).isoformat(),
+                    "seconds": 0,
+                }
+                for offset in range(7)
+            ],
+            "recent_workouts": [],
+        }
+    strength_daily_seconds = {
+        date.fromisoformat(item["date"]): item["seconds"]
+        for item in hevy["daily_training_seconds"]
+    }
+    result = build_dashboard(activities, today, strength_daily_seconds)
+    result["hevy"] = hevy
+    result["garmin_error"] = garmin_error
+    result["hevy_error"] = hevy_error
+    return result
+
+
+@app.get("/api/activities")
+def activities(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=50),
+    days: int = Query(default=90, ge=7, le=365),
+) -> dict[str, Any]:
+    try:
+        client = _garmin_client()
+        today = client.today()
+        start = today - timedelta(days=days - 1)
+        raw_activities = client.get_activities_by_date(
+            start.isoformat(),
+            today.isoformat(),
+        )
     except GarminConnectTooManyRequestsError as error:
         raise HTTPException(
             status_code=503,
@@ -299,11 +361,148 @@ def dashboard() -> dict[str, Any]:
             status_code=502,
             detail="Could not reach Garmin Connect. Please try again later.",
         ) from error
-    hevy = load_hevy_summary(today)
-    strength_daily_seconds = {
-        date.fromisoformat(item["date"]): item["seconds"]
-        for item in hevy["daily_training_seconds"]
+    except HTTPException as error:
+        raise error
+
+    summaries = sorted(
+        (_activity_summary(activity) for activity in raw_activities),
+        key=lambda activity: (activity["date"] or "", activity["id"]),
+        reverse=True,
+    )
+    total = len(summaries)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    start_index = (page - 1) * page_size
+
+    return {
+        "activities": summaries[start_index:start_index + page_size],
+        "page": page,
+        "page_size": page_size,
+        "total": total,
+        "total_pages": total_pages,
+        "period": {"from": start.isoformat(), "to": today.isoformat()},
     }
-    result = build_dashboard(activities, today, strength_daily_seconds)
-    result["hevy"] = hevy
-    return result
+
+
+def _first_number(*values: Any) -> float | None:
+    for value in values:
+        if isinstance(value, dict):
+            continue
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        return number
+    return None
+
+
+@app.get("/api/activities/{activity_id}")
+def activity_detail(activity_id: str) -> dict[str, Any]:
+    try:
+        client = _garmin_client()
+        summary = client.get_activity(activity_id)
+        details = client.get_activity_details(activity_id)
+    except GarminConnectTooManyRequestsError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Garmin rate-limited the request. Please wait a while and try again.",
+        ) from error
+    except GarminConnectAuthenticationError as error:
+        raise HTTPException(
+            status_code=401,
+            detail="Garmin authentication expired. Check your credentials and retry.",
+        ) from error
+    except GarminConnectConnectionError as error:
+        raise HTTPException(
+            status_code=502,
+            detail="Could not reach Garmin Connect. Please try again later.",
+        ) from error
+    except HTTPException as error:
+        raise error
+    except (KeyError, TypeError, AttributeError, ValueError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail="Garmin returned incomplete activity details.",
+        ) from error
+
+    if not isinstance(summary, dict):
+        summary = {}
+    if not isinstance(details, dict):
+        details = {}
+    summary_dto = summary.get("summaryDTO")
+    if not isinstance(summary_dto, dict):
+        summary_dto = details.get("summaryDTO")
+    if not isinstance(summary_dto, dict):
+        summary_dto = summary
+
+    activity_type = (
+        summary.get("activityType")
+        or summary.get("activityTypeDTO")
+        or summary_dto.get("activityType")
+        or summary_dto.get("activityTypeDTO")
+        or {}
+    )
+    if isinstance(activity_type, dict):
+        activity_type = activity_type.get("typeKey") or "activity"
+
+    distance_m = _first_number(
+        summary_dto.get("distance"),
+        summary.get("distance"),
+    )
+    duration_s = _first_number(
+        summary_dto.get("duration"),
+        summary_dto.get("elapsedDuration"),
+        summary.get("duration"),
+    )
+    elevation_m = _first_number(
+        summary_dto.get("elevationGain"),
+        summary_dto.get("totalAscent"),
+        summary.get("elevationGain"),
+        summary.get("totalAscent"),
+    )
+    calories = _first_number(
+        summary_dto.get("calories"),
+        summary_dto.get("activeKilocalories"),
+        summary.get("calories"),
+    )
+    average_hr = _first_number(
+        summary_dto.get("averageHR"),
+        summary_dto.get("avgHR"),
+        summary.get("averageHR"),
+    )
+    max_hr = _first_number(
+        summary_dto.get("maxHR"),
+        summary.get("maxHR"),
+    )
+    average_speed = _first_number(
+        summary_dto.get("averageSpeed"),
+        summary_dto.get("avgSpeed"),
+        summary.get("averageSpeed"),
+    )
+    steps = _first_number(
+        summary_dto.get("steps"),
+        summary.get("steps"),
+    )
+
+    pace_seconds_per_km = None
+    if distance_m and distance_m > 0 and duration_s and duration_s > 0:
+        pace_seconds_per_km = duration_s / (distance_m / 1000)
+
+    activity_day = _activity_day(summary) or _activity_day(summary_dto)
+
+    return {
+        "id": str(summary.get("activityId") or activity_id),
+        "name": summary.get("activityName") or summary_dto.get("activityName") or "Activity",
+        "type": str(activity_type).replace("_", " ").title(),
+        "date": activity_day.isoformat() if activity_day else None,
+        "distance_km": round(distance_m / 1000, 2) if distance_m is not None else None,
+        "duration_seconds": round(duration_s) if duration_s is not None else None,
+        "calories": round(calories) if calories is not None else None,
+        "average_hr": round(average_hr) if average_hr is not None else None,
+        "max_hr": round(max_hr) if max_hr is not None else None,
+        "average_pace_seconds_per_km": (
+            round(pace_seconds_per_km) if pace_seconds_per_km is not None else None
+        ),
+        "elevation_gain_m": round(elevation_m) if elevation_m is not None else None,
+        "steps": round(steps) if steps is not None else None,
+    }

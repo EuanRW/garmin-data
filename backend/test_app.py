@@ -3,7 +3,15 @@ from datetime import date
 import pytest
 from fastapi import HTTPException
 
-from backend.app import build_dashboard, build_hevy_summary, load_hevy_summary
+import backend.app as app_module
+from backend.app import (
+    activities,
+    activity_detail,
+    build_dashboard,
+    build_hevy_summary,
+    dashboard,
+    load_hevy_summary,
+)
 
 
 def test_build_dashboard_summarizes_current_and_previous_seven_days() -> None:
@@ -177,3 +185,95 @@ def test_load_hevy_summary_rejects_unrecognized_csv(monkeypatch, tmp_path) -> No
 
     with pytest.raises(HTTPException, match="Could not read the Hevy export"):
         load_hevy_summary(date(2026, 12, 22))
+
+
+def test_dashboard_returns_partial_data_when_garmin_is_unavailable(monkeypatch) -> None:
+    def unavailable_garmin() -> None:
+        raise HTTPException(status_code=502, detail="Could not reach Garmin Connect.")
+
+    monkeypatch.setattr(app_module, "_garmin_client", unavailable_garmin)
+    monkeypatch.setattr(
+        app_module,
+        "load_hevy_summary",
+        lambda today: {
+            "available": True,
+            "period": {"from": "2026-12-16", "to": "2026-12-22"},
+            "totals": {"sessions": 1, "duration_seconds": 1800, "sets": 3},
+            "previous_totals": {"sessions": 0, "duration_seconds": 0, "sets": 0},
+            "daily_training_seconds": [
+                {"date": "2026-12-22", "seconds": 1800},
+            ],
+            "recent_workouts": [],
+        },
+    )
+
+    result = dashboard()
+
+    assert result["totals"]["sessions"] == 0
+    assert result["hevy"]["totals"]["sessions"] == 1
+    assert result["garmin_error"] == "Could not reach Garmin Connect."
+
+
+def test_activities_returns_paginated_summaries(monkeypatch) -> None:
+    class GarminClient:
+        def today(self) -> date:
+            return date(2026, 12, 22)
+
+        def get_activities_by_date(self, start: str, end: str) -> list[dict]:
+            return [
+                {
+                    "activityId": index,
+                    "activityName": f"Activity {index}",
+                    "activityType": {"typeKey": "running"},
+                    "startTimeLocal": f"2026-12-{day:02d} 07:30:00",
+                    "distance": 5000,
+                    "duration": 1800,
+                }
+                for index, day in enumerate((22, 21, 20, 19, 18), start=1)
+            ]
+
+    monkeypatch.setattr(app_module, "_garmin_client", GarminClient)
+
+    result = activities(page=2, page_size=2, days=90)
+
+    assert result["page"] == 2
+    assert result["total"] == 5
+    assert result["total_pages"] == 3
+    assert [item["name"] for item in result["activities"]] == [
+        "Activity 3",
+        "Activity 4",
+    ]
+
+
+def test_activity_detail_returns_high_level_statistics(monkeypatch) -> None:
+    class GarminClient:
+        def get_activity(self, activity_id: str) -> dict:
+            return {
+                "activityId": int(activity_id),
+                "activityName": "Morning Run",
+                "activityTypeDTO": {"typeKey": "running"},
+                "summaryDTO": {
+                    "startTimeLocal": "2026-12-22T07:30:00.0",
+                    "distance": 5000,
+                    "duration": 1800,
+                    "calories": 420,
+                    "averageHR": 145,
+                    "maxHR": 168,
+                    "elevationGain": 72,
+                    "steps": 5100,
+                },
+            }
+
+        def get_activity_details(self, activity_id: str) -> dict:
+            return {"summaryDTO": {}}
+
+    monkeypatch.setattr(app_module, "_garmin_client", GarminClient)
+
+    result = activity_detail("123")
+
+    assert result["name"] == "Morning Run"
+    assert result["distance_km"] == 5.0
+    assert result["duration_seconds"] == 1800
+    assert result["average_pace_seconds_per_km"] == 360
+    assert result["calories"] == 420
+    assert result["average_hr"] == 145
