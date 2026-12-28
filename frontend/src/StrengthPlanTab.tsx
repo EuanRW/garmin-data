@@ -49,7 +49,13 @@ function dateLabel(date: Date): string {
 }
 
 function StrengthPlanTab({ hidden }: { hidden: boolean }) {
-  const [openWeek, setOpenWeek] = useState(0);
+  const [openWeek, setOpenWeek] = useState(() => {
+    const today = new Date();
+    const elapsedDays = Math.floor(
+      (Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) - startDate.getTime()) / 86400000,
+    );
+    return Math.max(0, Math.min(weeks.length - 1, Math.floor(elapsedDays / 7)));
+  });
 
   return (
     <section

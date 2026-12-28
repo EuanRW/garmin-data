@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import ActivitiesTab from "./ActivitiesTab";
 import PlanTab from "./PlanTab";
 import StrengthPlanTab from "./StrengthPlanTab";
 
@@ -39,6 +40,8 @@ type DashboardData = {
     distance_km: number;
     duration_seconds: number;
   }[];
+  garmin_error?: string | null;
+  hevy_error?: string | null;
 };
 
 function formatDuration(seconds: number): string {
@@ -67,7 +70,9 @@ function App() {
   const [data, setData] = useState<DashboardData | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<"overview" | "plan" | "strength">("overview");
+  const [lastSynced, setLastSynced] = useState<Date | null>(null);
+  const [activeTab, setActiveTab] = useState<"overview" | "activities" | "plan" | "strength">("overview");
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -79,6 +84,7 @@ function App() {
         throw new Error(body?.detail ?? `Request failed (${response.status})`);
       }
       setData((await response.json()) as DashboardData);
+      setLastSynced(new Date());
     } catch (reason) {
       setError(
         reason instanceof Error ? reason.message : "Could not load Garmin data.",
@@ -103,8 +109,30 @@ function App() {
     [data],
   );
 
+  const selectTab = (tab: "overview" | "activities" | "plan" | "strength") => {
+    setActiveTab(tab);
+  };
+
+  const onTabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    index: number,
+  ) => {
+    const tabs: Array<"overview" | "activities" | "plan" | "strength"> =
+      ["overview", "activities", "plan", "strength"];
+    let nextIndex = index;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % tabs.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + tabs.length) % tabs.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = tabs.length - 1;
+    else return;
+    event.preventDefault();
+    selectTab(tabs[nextIndex]);
+    tabRefs.current[nextIndex]?.focus();
+  };
+
   return (
     <main className="page-shell">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
       <header className="topbar">
         <a className="brand" href="/" aria-label="Garmin training dashboard">
           <span className="brand-mark" aria-hidden="true">
@@ -113,43 +141,72 @@ function App() {
           <span>GARMIN<span className="brand-light"> / TRAINING</span></span>
         </a>
         {activeTab === "overview" && (
-          <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
-            <span aria-hidden="true" className={loading ? "refresh-icon spinning" : "refresh-icon"}>
-              ↻
-            </span>
-            {loading ? "Syncing" : "Refresh"}
-          </button>
+          <div className="sync-controls">
+            {lastSynced && (
+              <span className="sync-status" aria-live="polite">
+                {loading ? "Syncing…" : `Synced ${lastSynced.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}
+              </span>
+            )}
+            <button className="refresh-button" onClick={() => void refresh()} disabled={loading}>
+              <span aria-hidden="true" className={loading ? "refresh-icon spinning" : "refresh-icon"}>
+                ↻
+              </span>
+              {loading ? "Syncing" : "Refresh"}
+            </button>
+          </div>
         )}
       </header>
 
       <nav className="dashboard-tabs" role="tablist" aria-label="Dashboard sections">
         <button
+          ref={(element) => { tabRefs.current[0] = element; }}
           id="overview-tab"
           className={`dashboard-tab ${activeTab === "overview" ? "active" : ""}`}
           role="tab"
           aria-selected={activeTab === "overview"}
           aria-controls="overview-panel"
-          onClick={() => setActiveTab("overview")}
+          tabIndex={activeTab === "overview" ? 0 : -1}
+          onClick={() => selectTab("overview")}
+          onKeyDown={(event) => onTabKeyDown(event, 0)}
         >
           Overview
         </button>
         <button
+          ref={(element) => { tabRefs.current[1] = element; }}
+          id="activities-tab"
+          className={`dashboard-tab ${activeTab === "activities" ? "active" : ""}`}
+          role="tab"
+          aria-selected={activeTab === "activities"}
+          aria-controls="activities-panel"
+          tabIndex={activeTab === "activities" ? 0 : -1}
+          onClick={() => selectTab("activities")}
+          onKeyDown={(event) => onTabKeyDown(event, 1)}
+        >
+          Activities
+        </button>
+        <button
+          ref={(element) => { tabRefs.current[2] = element; }}
           id="plan-tab"
           className={`dashboard-tab ${activeTab === "plan" ? "active" : ""}`}
           role="tab"
           aria-selected={activeTab === "plan"}
           aria-controls="training-plan-panel"
-          onClick={() => setActiveTab("plan")}
+          tabIndex={activeTab === "plan" ? 0 : -1}
+          onClick={() => selectTab("plan")}
+          onKeyDown={(event) => onTabKeyDown(event, 2)}
         >
           Marathon plan <span className="tab-period">18 WEEKS</span>
         </button>
         <button
+          ref={(element) => { tabRefs.current[3] = element; }}
           id="strength-plan-tab"
           className={`dashboard-tab ${activeTab === "strength" ? "active" : ""}`}
           role="tab"
           aria-selected={activeTab === "strength"}
           aria-controls="strength-plan-panel"
-          onClick={() => setActiveTab("strength")}
+          tabIndex={activeTab === "strength" ? 0 : -1}
+          onClick={() => selectTab("strength")}
+          onKeyDown={(event) => onTabKeyDown(event, 3)}
         >
           Strength plan <span className="tab-period">18 WEEKS</span>
         </button>
@@ -160,8 +217,9 @@ function App() {
         role="tabpanel"
         aria-labelledby="overview-tab"
         hidden={activeTab !== "overview"}
+        tabIndex={0}
       >
-      <section className="intro">
+      <section className="intro" id="main-content">
         <div>
           <div className="eyebrow"><span className="live-dot" /> YOUR TRAINING, AT A GLANCE</div>
           <h1>Weekly training</h1>
@@ -174,12 +232,12 @@ function App() {
         <div className="week-badge"><span aria-hidden="true">⌁</span> LAST 7 DAYS</div>
       </section>
 
-      {error && (
+      {(error || data?.garmin_error) && (
         <div className="error-banner" role="alert">
           <span className="error-symbol">!</span>
           <div>
             <strong>Couldn’t load your Garmin data</strong>
-            <p>{error}</p>
+            <p>{error || data?.garmin_error}</p>
           </div>
           <button onClick={() => void refresh()}>Try again</button>
         </div>
@@ -188,7 +246,7 @@ function App() {
       <section className="stats-grid" aria-label="Weekly training totals">
         <StatCard
           icon="◷"
-          label="TRAINING TIME"
+          label="GARMIN TRAINING TIME"
           value={data ? formatDuration(data.totals.duration_seconds) : "—"}
           trend={data ? changeLabel(data.totals.duration_seconds, data.previous_totals.duration_seconds) : ""}
           loading={loading && !data}
@@ -270,6 +328,23 @@ function App() {
             <span><i className="legend-swatch garmin-swatch" /> Garmin activity</span>
             <span><i className="legend-swatch strength-swatch" /> Strength (Hevy)</span>
           </div>
+          {data && (
+            <table className="sr-only">
+              <caption>Daily training time for the last seven days</caption>
+              <thead>
+                <tr><th scope="col">Date</th><th scope="col">Garmin activity</th><th scope="col">Hevy strength</th></tr>
+              </thead>
+              <tbody>
+                {data.daily_training_seconds.map((day) => (
+                  <tr key={day.date}>
+                    <th scope="row">{formatDate(day.date)}</th>
+                    <td>{formatDuration(day.seconds)}</td>
+                    <td>{formatDuration(day.strength_seconds)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
         </article>
 
         <article className="panel activities-panel">
@@ -320,8 +395,9 @@ function App() {
           </div>
           {!data?.hevy?.available ? (
             <div className="strength-empty">
-              Add your Hevy export as <code>data/workout_data.csv</code>, or set{" "}
-              <code>HEVY_CSV_PATH</code> in `.env`.
+              {data?.hevy_error
+                ? data.hevy_error
+                : "Add a Hevy CSV export to include strength workouts in this dashboard."}
             </div>
           ) : data.hevy.recent_workouts.length > 0 ? (
             <ul className="hevy-list">
@@ -353,6 +429,7 @@ function App() {
         <span>Data provided by Garmin Connect</span>
       </footer>
       </div>
+      <ActivitiesTab hidden={activeTab !== "activities"} />
       <PlanTab hidden={activeTab !== "plan"} />
       <StrengthPlanTab hidden={activeTab !== "strength"} />
     </main>
